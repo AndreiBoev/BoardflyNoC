@@ -5,10 +5,15 @@
 Поддерживаемый slice — до 1024; остальные 128 — hold-backs для авторемонта
 при сбоях чипа/хоста (тот же ICI domain, reroute на здоровый hold-back).
 
+Размещение hold-backs публично не раскрыто. Здесь принята явная модель:
+  последние HOLD_BACK_GROUPS групп (по умолчанию 32..35) целиком в резерве —
+  4 × 32 = 128. В anynet у hold-back роутеров нет compute-node: они остаются
+  в fabric как транзит, а uniform-трафик идёт только по 1024 active.
+
 Портовый бюджет платы (Google deep dive): 12 внешних = 8 copper + 4 OCS.
 K8 даёт 7 медных рёбер; восьмой copper — perfect matching.
 K36 даёт 35 оптических линков на группу при 8×4=32 номинальных портах —
-балансировка кладёт 4 или 5 OCS на плату (строго 4 на все платы невозможно).
+балансировка кладёт 4 или 5 OCS на плату.
 """
 
 from __future__ import annotations
@@ -26,6 +31,7 @@ BB, GROUP_BBS, GROUPS = 4, 8, 36
 N = BB * GROUP_BBS * GROUPS  # 1152 physical
 ACTIVE_SLICE = 1024
 HOLD_BACKS = N - ACTIVE_SLICE  # 128
+HOLD_BACK_GROUPS = 4  # целые группы в резерве; 4 × 32 = 128
 INJECTION_RATE = 0.02
 
 COPPER_PORTS_PER_BOARD = 8
@@ -76,6 +82,28 @@ def decode(node: int) -> tuple[int, int, int]:
     c = node % BB
     t = node // BB
     return t // GROUP_BBS, t % GROUP_BBS, c
+
+
+def hold_back_groups() -> frozenset[int]:
+    """Последние HOLD_BACK_GROUPS групп — резерв (не опубликовано Google)."""
+    if HOLD_BACK_GROUPS * GROUP_BBS * BB != HOLD_BACKS:
+        raise ValueError("HOLD_BACK_GROUPS не даёт ровно 128 чипов")
+    return frozenset(range(GROUPS - HOLD_BACK_GROUPS, GROUPS))
+
+
+def hold_back_chips() -> frozenset[int]:
+    reserved = hold_back_groups()
+    return frozenset(
+        chip(g, bb, c)
+        for g in reserved
+        for bb in range(GROUP_BBS)
+        for c in range(BB)
+    )
+
+
+def active_chips() -> list[int]:
+    reserved = hold_back_chips()
+    return [i for i in range(N) if i not in reserved]
 
 
 def boardfly_edges() -> set[tuple[int, int]]:
@@ -166,14 +194,22 @@ def port_budget(edges: set[tuple[int, int]]) -> dict:
     }
 
 
-def metrics(n: int, edges: set[tuple[int, int]]) -> dict:
+def _adjacency(n: int, edges: set[tuple[int, int]]) -> list[list[int]]:
     adj: list[list[int]] = [[] for _ in range(n)]
     for u, v in edges:
         adj[u].append(v)
         adj[v].append(u)
+    return adj
+
+
+def metrics(n: int, edges: set[tuple[int, int]], sources: list[int] | None = None) -> dict:
+    """Метрики по полному графу; diameter/ASP считаются от sources (default: все)."""
+    adj = _adjacency(n, edges)
     degrees = [len(row) for row in adj]
+    srcs = sources if sources is not None else list(range(n))
+    dests = set(srcs)
     hop_sum = hop_pairs = diameter = 0
-    for src in range(n):
+    for src in srcs:
         dist = [-1] * n
         dist[src] = 0
         q: deque[int] = deque([src])
@@ -185,13 +221,15 @@ def metrics(n: int, edges: set[tuple[int, int]]) -> dict:
                     q.append(v)
         if min(dist) < 0:
             raise SystemExit(f"граф несвязный от {src}")
-        diameter = max(diameter, max(dist))
-        for d in dist:
+        for dst in dests:
+            d = dist[dst]
             if d > 0:
+                diameter = max(diameter, d)
                 hop_sum += d
                 hop_pairs += 1
     return {
         "n": n,
+        "sources": len(srcs),
         "links": len(edges),
         "min_degree": min(degrees),
         "max_degree": max(degrees),
@@ -201,14 +239,23 @@ def metrics(n: int, edges: set[tuple[int, int]]) -> dict:
     }
 
 
-def write_anynet(path: Path, n: int, edges: set[tuple[int, int]]) -> None:
+def write_anynet(
+    path: Path,
+    n: int,
+    edges: set[tuple[int, int]],
+    compute_chips: list[int],
+) -> None:
+    """Все 1152 роутера в fabric; compute-node только у active (0..1023 подряд)."""
     neigh: list[list[int]] = [[] for _ in range(n)]
     for u, v in edges:
         neigh[u].append(v)
         neigh[v].append(u)
+    node_of = {chip_id: i for i, chip_id in enumerate(compute_chips)}
     lines = []
     for router in range(n):
-        parts = [f"router {router}", f"node {router}"]
+        parts = [f"router {router}"]
+        if router in node_of:
+            parts.append(f"node {node_of[router]}")
         for other in sorted(neigh[router]):
             parts.append(f"router {other} 1")
         lines.append(" ".join(parts))
@@ -235,14 +282,29 @@ def main() -> None:
     if not BOOKSIM.exists():
         raise SystemExit(f"Нет {BOOKSIM}. Соберите: make booksim")
 
+    reserved_groups = hold_back_groups()
+    reserved = hold_back_chips()
+    compute = active_chips()
+    if len(reserved) != HOLD_BACKS or len(compute) != ACTIVE_SLICE:
+        raise SystemExit(
+            f"hold-backs: ожидалось {HOLD_BACKS} reserved / {ACTIVE_SLICE} active, "
+            f"получено {len(reserved)} / {len(compute)}"
+        )
+
     graph = boardfly_edges()
-    m = metrics(N, graph)
+    m_all = metrics(N, graph)
+    m_slice = metrics(N, graph, sources=compute)
     ports = port_budget(graph)
     print(
-        f"n={m['n']} (active≤{ACTIVE_SLICE}, hold-backs={HOLD_BACKS}) "
-        f"deg={m['min_degree']}-{m['max_degree']} "
-        f"mean={m['mean_degree']:.3f} diam={m['diameter']} "
-        f"asp={m['asp']:.3f} links={m['links']}",
+        f"n={m_all['n']} active={len(compute)} hold-backs={len(reserved)} "
+        f"(groups {min(reserved_groups)}..{max(reserved_groups)}) "
+        f"deg={m_all['min_degree']}-{m_all['max_degree']} "
+        f"mean={m_all['mean_degree']:.3f} links={m_all['links']}",
+        flush=True,
+    )
+    print(
+        f"diam_all={m_all['diameter']} asp_all={m_all['asp']:.3f} "
+        f"diam_slice={m_slice['diameter']} asp_slice={m_slice['asp']:.3f}",
         flush=True,
     )
     print(
@@ -254,15 +316,17 @@ def main() -> None:
     )
 
     if (
-        m["n"] != 1152
-        or m["diameter"] != 7
-        or m["links"] != 3510
-        or abs(m["mean_degree"] - 6.094) > 0.02
+        m_all["n"] != 1152
+        or m_all["diameter"] != 7
+        or m_all["links"] != 3510
+        or abs(m_all["mean_degree"] - 6.094) > 0.02
     ):
         raise SystemExit(
             "инварианты Boardfly не сошлись "
             "(ожидались n=1152, diam=7, links=3510, mean≈6.094)"
         )
+    if m_slice["diameter"] > 7:
+        raise SystemExit(f"диаметр active-slice > 7: {m_slice['diameter']}")
     if ports["copper_min"] != COPPER_PORTS_PER_BOARD or ports["copper_max"] != COPPER_PORTS_PER_BOARD:
         raise SystemExit(
             f"copper-бюджет платы: ожидалось {COPPER_PORTS_PER_BOARD}, "
@@ -282,7 +346,15 @@ def main() -> None:
 
     OUT.mkdir(parents=True, exist_ok=True)
     anynet = OUT / "boardfly.anynet"
-    write_anynet(anynet, N, graph)
+    write_anynet(anynet, N, graph, compute)
+    (OUT / "hold_backs.txt").write_text(
+        "\n".join(
+            f"{i} group={decode(i)[0]} bb={decode(i)[1]} chip={decode(i)[2]}"
+            for i in sorted(reserved)
+        )
+        + "\n",
+        encoding="utf-8",
+    )
 
     cfg = OUT / "booksim.cfg"
     cfg.write_text(

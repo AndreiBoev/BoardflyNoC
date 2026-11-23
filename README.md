@@ -4,6 +4,8 @@
 
 Поддерживаемый максимум slice — **1024**: остальные **128** чипов — *hold-backs* в том же ICI domain. При сбое чипа/хоста трафик автоматически переводится на здоровый hold-back, чтобы держать uptime slice 1024 выше ~99%.
 
+Размещение hold-backs Google не публикует. В стенде принята явная модель: **последние 4 группы (32–35)** целиком в резерве (\(4 \times 32 = 128\)). В anynet у них нет compute-node — только транзит по ICI; uniform-трафик идёт по 1024 active.
+
 ![Иерархия Boardfly: K4 на плате, K8 в группе, K36 в pod](images/boardfly-hierarchy.png)
 
 Слева — группа: 8 плат с полносвязными 4 TPU на каждой, платы тоже полносвязны. Справа — 36 групп в pod, связанных через OCS.
@@ -16,7 +18,7 @@ git submodule update --init --recursive
 make
 ```
 
-`scripts/boardfly.py` строит граф (K4 / K8+matching / K36), проверяет порт-бюджет и диаметр, гоняет uniform-трафик.
+`scripts/boardfly.py` строит граф (K4 / K8+matching / K36), помечает hold-backs, проверяет порт-бюджет и диаметр, гоняет uniform-трафик по active slice.
 
 Диаметр **7**: худший путь между чипами разных групп — три hops в группе-источнике, один оптический hop через OCS и три hops в группе назначения.
 
@@ -25,7 +27,8 @@ make
 Ожидаемый вывод:
 
 ```
-n=1152 (active≤1024, hold-backs=128) deg=5-8 mean=6.094 diam=7 asp=4.985 links=3510
+n=1152 active=1024 hold-backs=128 (groups 32..35) deg=5-8 mean=6.094 links=3510
+diam_all=7 asp_all=4.985 diam_slice=7 asp_slice=4.986
 ports copper=8-8 ocs=4-5 (mean 4.375) chip_ocs≤2
-inj=0.02 latency=25.970 hops=5.979 accepted=0.020
+inj=0.02 latency=25.898 hops=5.963 accepted=0.020
 ```
