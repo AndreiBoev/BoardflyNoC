@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""Boardfly 4×8×32: граф → anynet → BookSim.
+"""Boardfly 4×8×17: граф → anynet → BookSim.
 
-Временно без hold-backs: 32 группы × 32 чипа = 1024 (как max active slice).
-Порты платы (Google deep dive): 8 copper + 4 OCS.
+17 групп × 32 чипа = 544. K17 даёт ровно 16 OCS/группу =
+2 на плату при укладке по индексу пира (без «дырки» 31/32).
+Порты платы (Google deep dive): 8 copper + ≤4 OCS.
 K8 даёт 7 медных рёбер; восьмой copper — perfect matching.
-K32 даёт 31 оптический линк/группу при бюджете 8×4=32 —
-укладка плата q%8, чип q//8: ≤4 OCS на плату, ≤1 на чип.
 """
 
 from __future__ import annotations
@@ -19,12 +18,14 @@ ROOT = Path(__file__).resolve().parents[1]
 BOOKSIM = ROOT / "booksim2" / "src" / "booksim"
 OUT = ROOT / "experiments"
 
-BB, GROUP_BBS, GROUPS = 4, 8, 32
-N = BB * GROUP_BBS * GROUPS  # 1024
+BB, GROUP_BBS, GROUPS = 4, 8, 17
+N = BB * GROUP_BBS * GROUPS  # 544
 INJECTION_RATE = 0.02
 
 COPPER_PORTS_PER_BOARD = 8
 OCS_PORTS_PER_BOARD = 4
+# K17 → 16 линков/группу; round-robin по платам → ровно 2 OCS на плату.
+OCS_PORTS_USED_PER_BOARD = (GROUPS - 1) // GROUP_BBS  # 2
 
 CFG = """\
 topology = anynet;
@@ -73,6 +74,12 @@ def decode(node: int) -> tuple[int, int, int]:
     return t // GROUP_BBS, t % GROUP_BBS, c
 
 
+def ocs_endpoint(local_group: int, remote_group: int) -> tuple[int, int]:
+    """Индекс пира → (плата, чип): равномерно по всем |G|-1 связям."""
+    idx = remote_group if remote_group < local_group else remote_group - 1
+    return idx % GROUP_BBS, idx // GROUP_BBS
+
+
 def boardfly_edges() -> set[tuple[int, int]]:
     edges: set[tuple[int, int]] = set()
 
@@ -100,13 +107,12 @@ def boardfly_edges() -> set[tuple[int, int]]:
             cj = (i % BB + 1) % BB
             link(chip(g, i, ci), chip(g, j, cj))
 
-    # Pod: K32 через OCS. Эндпоинт: плата q%8, чип q//8 → ≤1 OCS на чип, ≤4 на плату.
+    # Pod: K17 через OCS. Эндпоинт по индексу пира → ровно 2 OCS/плату, ≤1/чип.
     for p in range(GROUPS):
         for q in range(p + 1, GROUPS):
-            link(
-                chip(p, q % GROUP_BBS, q // GROUP_BBS),
-                chip(q, p % GROUP_BBS, p // GROUP_BBS),
-            )
+            bp, cp = ocs_endpoint(p, q)
+            bq, cq = ocs_endpoint(q, p)
+            link(chip(p, bp, cp), chip(q, bq, cq))
 
     return edges
 
@@ -214,6 +220,13 @@ def main() -> None:
     if not BOOKSIM.exists():
         raise SystemExit(f"Нет {BOOKSIM}. Соберите: make booksim")
 
+    if (GROUPS - 1) % GROUP_BBS != 0:
+        raise SystemExit("для равномерной оптики |G|-1 должно делиться на число плат")
+    if OCS_PORTS_USED_PER_BOARD > OCS_PORTS_PER_BOARD:
+        raise SystemExit("OCS на плату превышает бюджет 4")
+    if OCS_PORTS_USED_PER_BOARD > BB:
+        raise SystemExit("OCS на плату превышает число чипов (нужно >1 OCS/чип)")
+
     graph = boardfly_edges()
     m = metrics(N, graph)
     ports = port_budget(graph)
@@ -230,30 +243,41 @@ def main() -> None:
         flush=True,
     )
 
+    expected_links = (
+        GROUPS * GROUP_BBS * 6  # K4 per board
+        + GROUPS * (28 + 4)  # K8 + copper matching per group
+        + GROUPS * (GROUPS - 1) // 2  # K_G optical
+    )
+    expected_mean = 2 * expected_links / N
     if (
-        m["n"] != 1024
+        m["n"] != N
         or m["diameter"] != 7
-        or m["links"] != 3056
-        or abs(m["mean_degree"] - 5.969) > 0.02
+        or m["links"] != expected_links
+        or abs(m["mean_degree"] - expected_mean) > 0.02
     ):
         raise SystemExit(
-            "инварианты Boardfly не сошлись "
-            "(ожидались n=1024, diam=7, links=3056, mean≈5.969)"
+            f"инварианты Boardfly не сошлись "
+            f"(ожидались n={N}, diam=7, links={expected_links}, mean≈{expected_mean:.3f}; "
+            f"получено n={m['n']}, diam={m['diameter']}, links={m['links']}, "
+            f"mean={m['mean_degree']:.3f})"
         )
     if ports["copper_min"] != COPPER_PORTS_PER_BOARD or ports["copper_max"] != COPPER_PORTS_PER_BOARD:
         raise SystemExit(
             f"copper-бюджет платы: ожидалось {COPPER_PORTS_PER_BOARD}, "
             f"получено {ports['copper_min']}-{ports['copper_max']}"
         )
-    if ports["optical_max"] > OCS_PORTS_PER_BOARD or ports["optical_min"] < OCS_PORTS_PER_BOARD - 1:
+    if (
+        ports["optical_min"] != OCS_PORTS_USED_PER_BOARD
+        or ports["optical_max"] != OCS_PORTS_USED_PER_BOARD
+    ):
         raise SystemExit(
-            f"OCS-бюджет платы: ожидалось {OCS_PORTS_PER_BOARD - 1}..{OCS_PORTS_PER_BOARD}, "
+            f"OCS должны быть равномерны: ожидали {OCS_PORTS_USED_PER_BOARD} на плату, "
             f"получено {ports['optical_min']}-{ports['optical_max']}"
         )
     if ports["chip_optical_max"] > 1:
         raise SystemExit("на чипе должен быть не больше одного оптического порта")
     if any(n != GROUPS - 1 for n in ports["group_optical"]):
-        raise SystemExit("у группы должно быть ровно |G|-1 оптических линков (K32)")
+        raise SystemExit(f"у группы должно быть ровно |G|-1 оптических линков (K{GROUPS})")
 
     OUT.mkdir(parents=True, exist_ok=True)
     anynet = OUT / "boardfly.anynet"
