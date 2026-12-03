@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Boardfly 4×8×17: граф → anynet → BookSim.
+"""Boardfly 4×8×33: граф → anynet → BookSim.
 
-17 групп × 32 чипа = 544. K17 даёт ровно 16 OCS/группу =
-2 на плату при укладке по индексу пира (без «дырки» 31/32).
-Порты платы (Google deep dive): 8 copper + ≤4 OCS.
+33 группы × 32 чипа = 1056. K33 даёт ровно 32 OCS/группу =
+4 на плату и 1 на чип при укладке по индексу пира.
+Порты платы (Google deep dive): 8 copper + 4 OCS.
 K8 даёт 7 медных рёбер; восьмой copper — perfect matching.
 """
 
@@ -18,14 +18,14 @@ ROOT = Path(__file__).resolve().parents[1]
 BOOKSIM = ROOT / "booksim2" / "src" / "booksim"
 OUT = ROOT / "experiments"
 
-BB, GROUP_BBS, GROUPS = 4, 8, 17
-N = BB * GROUP_BBS * GROUPS  # 544
+BB, GROUP_BBS, GROUPS = 4, 8, 33
+N = BB * GROUP_BBS * GROUPS  # 1056
 INJECTION_RATE = 0.02
 
 COPPER_PORTS_PER_BOARD = 8
 OCS_PORTS_PER_BOARD = 4
-# K17 → 16 линков/группу; round-robin по платам → ровно 2 OCS на плату.
-OCS_PORTS_USED_PER_BOARD = (GROUPS - 1) // GROUP_BBS  # 2
+# K33 → 32 линка/группу; round-robin → ровно 4 OCS на плату, 1 на чип.
+OCS_PORTS_USED_PER_BOARD = (GROUPS - 1) // GROUP_BBS  # 4
 
 CFG = """\
 topology = anynet;
@@ -107,7 +107,7 @@ def boardfly_edges() -> set[tuple[int, int]]:
             cj = (i % BB + 1) % BB
             link(chip(g, i, ci), chip(g, j, cj))
 
-    # Pod: K17 через OCS. Эндпоинт по индексу пира → ровно 2 OCS/плату, ≤1/чип.
+    # Pod: K33 через OCS. Эндпоинт по индексу пира → ровно 4 OCS/плату, 1/чип.
     for p in range(GROUPS):
         for q in range(p + 1, GROUPS):
             bp, cp = ocs_endpoint(p, q)
