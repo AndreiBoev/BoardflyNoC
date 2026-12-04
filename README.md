@@ -1,6 +1,6 @@
 # Boardfly 4×8×32
 
-Минимальный стенд: иерархия TPU 8i (**4 × 8 × 32 = 1024** чипа) в [BookSim 2.0](https://github.com/booksim/booksim2) — размер active slice без hold-backs.
+Минимальный стенд: иерархия TPU 8i (**4 × 8 × 32 = 1024** чипа) в [BookSim 2.0](https://github.com/booksim/booksim2).
 
 ![Иерархия Boardfly: K4 на плате, K8 в группе, группы через OCS](images/boardfly-hierarchy.png)
 
