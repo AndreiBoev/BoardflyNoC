@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Boardfly 4×8×33: граф → anynet → BookSim.
+"""Boardfly 4×8×32: граф → anynet → BookSim.
 
-33 группы × 32 чипа = 1056. K33 даёт ровно 32 OCS/группу =
-4 на плату и 1 на чип при укладке по индексу пира.
-Порты платы (Google deep dive): 8 copper + 4 OCS.
-K8 даёт 7 медных рёбер; восьмой copper — perfect matching.
+32 группы × 32 чипа = 1024 (active slice).
+Полный K32 даёт только 31 OCS/группу — на 1 меньше бюджета 8×4=32.
+Компромисс: K32 + perfect matching параллельных OCS (16 рёбер) →
+ровно 32 порта/группу = 4 на плату и 1 на чип, diam=7.
+Trade-off: у 16 пар групп два оптических линка вместо одного
+(через разные чипы); зато N=1024 и равномерный бюджет 8+4.
 """
 
 from __future__ import annotations
@@ -18,14 +20,16 @@ ROOT = Path(__file__).resolve().parents[1]
 BOOKSIM = ROOT / "booksim2" / "src" / "booksim"
 OUT = ROOT / "experiments"
 
-BB, GROUP_BBS, GROUPS = 4, 8, 33
-N = BB * GROUP_BBS * GROUPS  # 1056
+BB, GROUP_BBS, GROUPS = 4, 8, 32
+N = BB * GROUP_BBS * GROUPS  # 1024
 INJECTION_RATE = 0.02
 
 COPPER_PORTS_PER_BOARD = 8
 OCS_PORTS_PER_BOARD = 4
-# K33 → 32 линка/группу; round-robin → ровно 4 OCS на плату, 1 на чип.
-OCS_PORTS_USED_PER_BOARD = (GROUPS - 1) // GROUP_BBS  # 4
+# K32 (31) + OCS-matching (1) = 32 порта/группу → ровно 4 на плату.
+OCS_PORTS_USED_PER_BOARD = OCS_PORTS_PER_BOARD
+OCS_LINKS_PER_GROUP = GROUP_BBS * OCS_PORTS_USED_PER_BOARD  # 32
+PARALLEL_OCS_SLOT = OCS_LINKS_PER_GROUP - 1  # свободный слот после 31 пира K32
 
 CFG = """\
 topology = anynet;
@@ -74,10 +78,15 @@ def decode(node: int) -> tuple[int, int, int]:
     return t // GROUP_BBS, t % GROUP_BBS, c
 
 
-def ocs_endpoint(local_group: int, remote_group: int) -> tuple[int, int]:
-    """Индекс пира → (плата, чип): равномерно по всем |G|-1 связям."""
-    idx = remote_group if remote_group < local_group else remote_group - 1
+def ocs_slot(idx: int) -> tuple[int, int]:
+    """Слот 0..31 → (плата, чип): ровно 4 OCS на плату, ≤1 на чип."""
     return idx % GROUP_BBS, idx // GROUP_BBS
+
+
+def ocs_endpoint(local_group: int, remote_group: int) -> tuple[int, int]:
+    """Индекс пира среди |G|-1 соседей K32 → (плата, чип)."""
+    idx = remote_group if remote_group < local_group else remote_group - 1
+    return ocs_slot(idx)
 
 
 def boardfly_edges() -> set[tuple[int, int]]:
@@ -107,12 +116,19 @@ def boardfly_edges() -> set[tuple[int, int]]:
             cj = (i % BB + 1) % BB
             link(chip(g, i, ci), chip(g, j, cj))
 
-    # Pod: K33 через OCS. Эндпоинт по индексу пира → ровно 4 OCS/плату, 1/чип.
+    # Pod: K32 через OCS (31 линк/группу).
     for p in range(GROUPS):
         for q in range(p + 1, GROUPS):
             bp, cp = ocs_endpoint(p, q)
             bq, cq = ocs_endpoint(q, p)
             link(chip(p, bp, cp), chip(q, bq, cq))
+
+    # 32-й OCS-порт: matching параллельных линков на свободном слоте
+    # (другие чипы, чем у ребра K32) → ровно 4 OCS/плату.
+    bp, cp = ocs_slot(PARALLEL_OCS_SLOT)
+    for p in range(0, GROUPS, 2):
+        q = p + 1
+        link(chip(p, bp, cp), chip(q, bp, cp))
 
     return edges
 
@@ -220,12 +236,12 @@ def main() -> None:
     if not BOOKSIM.exists():
         raise SystemExit(f"Нет {BOOKSIM}. Соберите: make booksim")
 
-    if (GROUPS - 1) % GROUP_BBS != 0:
-        raise SystemExit("для равномерной оптики |G|-1 должно делиться на число плат")
-    if OCS_PORTS_USED_PER_BOARD > OCS_PORTS_PER_BOARD:
-        raise SystemExit("OCS на плату превышает бюджет 4")
-    if OCS_PORTS_USED_PER_BOARD > BB:
-        raise SystemExit("OCS на плату превышает число чипов (нужно >1 OCS/чип)")
+    if GROUPS % 2 != 0:
+        raise SystemExit("для OCS-matching число групп должно быть чётным")
+    if OCS_LINKS_PER_GROUP != GROUP_BBS * OCS_PORTS_PER_BOARD:
+        raise SystemExit("OCS-бюджет группы должен быть 8×4")
+    if PARALLEL_OCS_SLOT // GROUP_BBS >= BB:
+        raise SystemExit("параллельный OCS-слот выходит за число чипов на плате")
 
     graph = boardfly_edges()
     m = metrics(N, graph)
@@ -243,10 +259,11 @@ def main() -> None:
         flush=True,
     )
 
+    optical_edges = GROUPS * (GROUPS - 1) // 2 + GROUPS // 2  # K32 + matching
     expected_links = (
         GROUPS * GROUP_BBS * 6  # K4 per board
         + GROUPS * (28 + 4)  # K8 + copper matching per group
-        + GROUPS * (GROUPS - 1) // 2  # K_G optical
+        + optical_edges
     )
     expected_mean = 2 * expected_links / N
     if (
@@ -276,8 +293,11 @@ def main() -> None:
         )
     if ports["chip_optical_max"] > 1:
         raise SystemExit("на чипе должен быть не больше одного оптического порта")
-    if any(n != GROUPS - 1 for n in ports["group_optical"]):
-        raise SystemExit(f"у группы должно быть ровно |G|-1 оптических линков (K{GROUPS})")
+    if any(n != OCS_LINKS_PER_GROUP for n in ports["group_optical"]):
+        raise SystemExit(
+            f"у группы должно быть ровно {OCS_LINKS_PER_GROUP} оптических портов "
+            f"(K{GROUPS} + matching)"
+        )
 
     OUT.mkdir(parents=True, exist_ok=True)
     anynet = OUT / "boardfly.anynet"
