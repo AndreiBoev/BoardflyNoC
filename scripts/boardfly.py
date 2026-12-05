@@ -22,6 +22,16 @@ N = BB * GROUP_BBS * GROUPS  # 1024
 CHIPS_PER_GROUP = BB * GROUP_BBS  # 32
 INJECTION_RATE = 0.02
 
+# Профили — штатные паттерны BookSim (src/traffic.cpp), inj общий.
+# random:     uniform, dest = RandomInt(N-1) (включая себя).
+# bitreverse: bitrev, разворот 10 бит id (N=1024=2^10).
+# tornado:    две base-32 цифры id (чип в группе, группа), сдвиг каждой на 15.
+#             BookSim: (digit + (k+1)/2 - 1) mod k, k=32, n=2, xr=1.
+# hotspot:    весь трафик равномерно на чип 0 платы 0 каждой группы
+#             (узлы 0,32,…,992) — 32 приёмника, равные веса.
+TORNADO_K, TORNADO_DIMS = 32, 2
+HOTSPOT_NODES = tuple(g * CHIPS_PER_GROUP for g in range(GROUPS))
+
 COPPER_PORTS_PER_BOARD = 8
 OCS_PORTS_PER_BOARD = 4
 # Слот параллельного OCS (после 31 пира K32): board 7, chip 3.
@@ -40,7 +50,7 @@ EXPECTED_MEAN_DEGREE = 2 * EXPECTED_LINKS / N  # 6.0
 CFG = """\
 topology = anynet;
 routing_function = min;
-traffic = uniform;
+traffic = {traffic};
 use_read_write = 0;
 sim_type = latency;
 warmup_periods = 1;
@@ -236,6 +246,63 @@ def parse_stats(output: str) -> dict:
     }
 
 
+def bitrev_dest(source: int, nodes: int = N) -> int:
+    """BookSim BitRevTrafficPattern: разворот бит id."""
+    result = 0
+    width = nodes
+    while width > 1:
+        result = (result << 1) | (source & 1)
+        source >>= 1
+        width >>= 1
+    return result
+
+
+def tornado_dest(source: int, k: int = TORNADO_K, dims: int = TORNADO_DIMS) -> int:
+    """BookSim TornadoTrafficPattern при xr=1."""
+    shift = (k + 1) // 2 - 1
+    offset = 1
+    result = 0
+    for _ in range(dims):
+        result += offset * (((source // offset) % k + shift) % k)
+        offset *= k
+    return result
+
+
+def traffic_patterns() -> list[tuple[str, str]]:
+    """Имя профиля → строка traffic= BookSim.
+
+    tokenize_str режет список только по запятым внутри одной пары скобок,
+    поэтому k,n,xr — один список, а узлы hotspot — вложенный.
+    """
+    nodes = ",".join(str(node) for node in HOTSPOT_NODES)
+    tornado = f"tornado({{{TORNADO_K},{TORNADO_DIMS},1}})"
+    hotspot = f"hotspot({{{{{nodes}}}}})"
+    return [
+        ("random", "uniform"),
+        ("bitreverse", "bitrev"),
+        ("tornado", tornado),
+        ("hotspot", hotspot),
+    ]
+
+
+def check_patterns() -> None:
+    if N & (N - 1):
+        raise SystemExit(f"bitrev требует степень двойки, N={N}")
+    if TORNADO_K**TORNADO_DIMS != N:
+        raise SystemExit(f"tornado: {TORNADO_K}^{TORNADO_DIMS} != {N}")
+    for name, dest_of in (
+        ("bitreverse", bitrev_dest),
+        ("tornado", tornado_dest),
+    ):
+        seen = {dest_of(src) for src in range(N)}
+        if seen != set(range(N)):
+            raise SystemExit(f"{name}: не биекция на 0..{N - 1}")
+    if len(set(HOTSPOT_NODES)) != len(HOTSPOT_NODES) or any(
+        node < 0 or node >= N for node in HOTSPOT_NODES
+    ):
+        raise SystemExit("hotspot: узлы вне 0..N-1 или с повторами")
+
+
 def check_invariants(m: dict, ports: dict) -> None:
     if (
         m["n"] != N
@@ -280,34 +347,42 @@ def main() -> None:
     )
     check_invariants(m, ports)
 
+    check_patterns()
+
     OUT.mkdir(parents=True, exist_ok=True)
     anynet = OUT / "boardfly.anynet"
     write_anynet(anynet, N, graph)
 
-    cfg = OUT / "booksim.cfg"
-    cfg.write_text(
-        CFG.format(network_file=anynet, injection_rate=INJECTION_RATE),
-        encoding="utf-8",
-    )
-    proc = subprocess.run(
-        [str(BOOKSIM), str(cfg)],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        timeout=420,
-        check=False,
-    )
-    log = OUT / "booksim.log"
-    output = (proc.stdout or "") + (("\n" + proc.stderr) if proc.stderr else "")
-    log.write_text(output, encoding="utf-8")
-    stats = parse_stats(output)
-    if not stats["completed"] or stats["latency"] is None:
-        raise SystemExit(f"BookSim не завершился, см. {log}")
-    print(
-        f"inj={INJECTION_RATE:.2f} latency={stats['latency']:.3f} "
-        f"hops={stats['hops']:.3f} accepted={stats['accepted']:.3f}",
-        flush=True,
-    )
+    for name, traffic in traffic_patterns():
+        cfg = OUT / f"booksim-{name}.cfg"
+        cfg.write_text(
+            CFG.format(
+                network_file=anynet,
+                injection_rate=INJECTION_RATE,
+                traffic=traffic,
+            ),
+            encoding="utf-8",
+        )
+        proc = subprocess.run(
+            [str(BOOKSIM), str(cfg)],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=900,
+            check=False,
+        )
+        log = OUT / f"booksim-{name}.log"
+        output = (proc.stdout or "") + (("\n" + proc.stderr) if proc.stderr else "")
+        log.write_text(output, encoding="utf-8")
+        stats = parse_stats(output)
+        if not stats["completed"] or stats["latency"] is None or stats["hops"] is None:
+            raise SystemExit(f"BookSim ({name}) не завершился, см. {log}")
+        print(
+            f"{name:<10} inj={INJECTION_RATE:.2f} "
+            f"latency={stats['latency']:.3f} hops={stats['hops']:.3f} "
+            f"accepted={stats['accepted']:.3f}",
+            flush=True,
+        )
 
 
 if __name__ == "__main__":

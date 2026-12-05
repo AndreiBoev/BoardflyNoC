@@ -16,7 +16,12 @@ git submodule update --init --recursive
 make
 ```
 
-`scripts/boardfly.py` строит граф (K4 / K8+matching / K32+OCS-matching), проверяет порт-бюджет и диаметр, гоняет uniform-трафик.
+`scripts/boardfly.py` строит граф (K4 / K8+matching / K32+OCS-matching), проверяет порт-бюджет и диаметр и гоняет четыре профиля BookSim при inj=0.02.
+
+- **random** — `uniform`: назначение равномерно из `0…1023` (BookSim может выбрать тот же узел).
+- **bitreverse** — `bitrev`: разворот 10 бит номера чипа (`1024 = 2^10`).
+- **tornado** — `tornado({32,2,1})`: номер чипа — две цифры по основанию 32 (чип в группе и номер группы). Каждая сдвигается на `(32+1)/2 − 1 = 15`.
+- **hotspot** — `hotspot({{0,32,…,992}})`: весь трафик равномерно на чип 0 платы 0 каждой группы, 32 приёмника с равными весами.
 
 Диаметр **7**: худший путь между чипами разных групп — три hops в группе-источнике, один оптический hop через OCS и три hops в группе назначения.
 
@@ -26,5 +31,8 @@ make
 
 ```
 n=1024 deg=5-7 mean=6.000 diam=7 asp=5.008 links=3072
-inj=0.02 latency=25.973 hops=5.982 accepted=0.020
+random     inj=0.02 latency=25.973 hops=5.982 accepted=0.020
+bitreverse inj=0.02 latency=23.539 hops=5.371 accepted=0.020
+tornado    inj=0.02 latency=26.341 hops=6.024 accepted=0.020
+hotspot    inj=0.02 latency=27.772 hops=6.155 accepted=0.020
 ```
