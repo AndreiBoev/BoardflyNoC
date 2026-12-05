@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Boardfly 4×8×32 → anynet → BookSim.
 
-Иерархия: K4 на плате, K8+matching по меди в группе, K32+matching по OCS.
-Бюджет платы: 8 copper + 4 OCS. K32 даёт 31 оптический линк/группу;
-16-й matching параллельных OCS заполняет 32-й порт → ровно 4 OCS/плату, 1/чип.
+Иерархия: K4 на плате, циркулянт меди внутри группы, циркулянт по OCS.
+Бюджет платы: 8 copper + 4 OCS. Простой циркулянт на 8 платах имеет
+степень ≤7, на 32 группах — ≤31; обе степени зафиксированы удвоением
+антипода (шаг 4 и шаг 16).
 """
 
 from __future__ import annotations
@@ -34,15 +35,23 @@ HOTSPOT_NODES = tuple(g * CHIPS_PER_GROUP for g in range(GROUPS))
 
 COPPER_PORTS_PER_BOARD = 8
 OCS_PORTS_PER_BOARD = 4
-# Слот параллельного OCS (после 31 пира K32): board 7, chip 3.
-PARALLEL_OCS_SLOT = CHIPS_PER_GROUP - 1
+# Простой C_8(1..4) имеет степень 7: шаг 4 ≡ −4 и даёт один порт.
+# 7 copper на плату — меньше бюджета 8. Степень фиксируем на 8
+# вторым антиподом плат.
+COPPER_STEPS = (1, 2, 3, 4, 4)
+# Простой C_32(1..16) имеет степень 31: шаг 16 ≡ −16 и даёт один порт.
+# 31 OCS на группу — меньше 4 на плату (8×4=32). Степень фиксируем на 32
+# вторым антиподом групп.
+CIRCULANT_STEPS = (
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 16,
+)
+CIRCULANT_DEGREE = OCS_PORTS_PER_BOARD * GROUP_BBS  # 32
 
-# K4·boards + (K8+cu-match)·groups + (K32 + OCS-match)
+# K4·boards + copper circulant degree 8 + optical circulant degree 32
 EXPECTED_LINKS = (
     GROUPS * GROUP_BBS * 6
-    + GROUPS * (28 + 4)
-    + GROUPS * (GROUPS - 1) // 2
-    + GROUPS // 2
+    + GROUPS * GROUP_BBS * COPPER_PORTS_PER_BOARD // 2
+    + GROUPS * CIRCULANT_DEGREE // 2
 )
 EXPECTED_DIAMETER = 7
 EXPECTED_MEAN_DEGREE = 2 * EXPECTED_LINKS / N  # 6.0
@@ -99,10 +108,51 @@ def ocs_slot(idx: int) -> tuple[int, int]:
     return idx % GROUP_BBS, idx // GROUP_BBS
 
 
-def ocs_endpoint(local: int, remote: int) -> tuple[int, int]:
-    """Эндпоинт K32: индекс пира среди |G|-1 соседей."""
-    idx = remote if remote < local else remote - 1
-    return ocs_slot(idx)
+def copper_ports() -> list[tuple[int, int]]:
+    """8 медных портов платы: (шаг со знаком, номер копии).
+
+    Шаг d < 4 занимает пару +d и −d. Шаг 4 — один порт на копию,
+    потому что +4 ≡ −4. Индекс порта k садится на чип k % 4,
+    по два линка на чип.
+    """
+    ports: list[tuple[int, int]] = []
+    copies: Counter[int] = Counter()
+    for step in COPPER_STEPS:
+        copy = copies[step]
+        copies[step] += 1
+        if 2 * step == GROUP_BBS:
+            ports.append((step, copy))
+        else:
+            ports.append((step, copy))
+            ports.append((-step, copy))
+    if len(ports) != COPPER_PORTS_PER_BOARD or len(set(ports)) != len(ports):
+        raise RuntimeError(
+            f"медный циркулянт даёт {len(ports)} портов, бюджет {COPPER_PORTS_PER_BOARD}"
+        )
+    return ports
+
+
+def circulant_ports() -> list[tuple[int, int]]:
+    """32 порта группы: (шаг со знаком, номер копии).
+
+    Шаг d < 16 занимает пару портов +d и −d. Шаг 16 — один порт на копию,
+    потому что +16 ≡ −16. Индекс порта k садится на чип (k // 8) платы (k % 8).
+    """
+    ports: list[tuple[int, int]] = []
+    copies: Counter[int] = Counter()
+    for step in CIRCULANT_STEPS:
+        copy = copies[step]
+        copies[step] += 1
+        if 2 * step == GROUPS:
+            ports.append((step, copy))
+        else:
+            ports.append((step, copy))
+            ports.append((-step, copy))
+    if len(ports) != CIRCULANT_DEGREE or len(set(ports)) != len(ports):
+        raise RuntimeError(
+            f"циркулянт даёт {len(ports)} портов, бюджет {CIRCULANT_DEGREE}"
+        )
+    return ports
 
 
 def boardfly_edges() -> set[tuple[int, int]]:
@@ -120,29 +170,55 @@ def boardfly_edges() -> set[tuple[int, int]]:
                 for b in range(a + 1, BB):
                     link(chip(g, bb, a), chip(g, bb, b))
 
-        # K8 по меди (7 портов/плату)
-        for i in range(GROUP_BBS):
-            for j in range(i + 1, GROUP_BBS):
-                link(chip(g, i, j % BB), chip(g, j, i % BB))
+    # Циркулянт меди по платам. Ребро шага d < 4: порт +d платы b ↔ порт −d платы b+d.
+    # Антипод (шаг 4, две копии): оба конца на одном и том же номере порта.
+    boards = copper_ports()
+    board_at = {port: idx for idx, port in enumerate(boards)}
 
-        # 8-й copper: diametric matching через центр — (0,4)(1,5)(2,6)(3,7).
-        # K8 уже даёт i↔i+4 на чипах i%4; параллель — на (i%4+1)%4.
-        for i in range(GROUP_BBS // 2):
-            j = i + GROUP_BBS // 2
-            c = (i % BB + 1) % BB
-            link(chip(g, i, c), chip(g, j, c))
+    def copper_end(group: int, board: int, port: tuple[int, int]) -> int:
+        return chip(group, board, board_at[port] % BB)
 
-    # K32 по OCS
-    for p in range(GROUPS):
-        for q in range(p + 1, GROUPS):
-            bp, cp = ocs_endpoint(p, q)
-            bq, cq = ocs_endpoint(q, p)
-            link(chip(p, bp, cp), chip(q, bq, cq))
+    emitted_cu: Counter[int] = Counter()
+    for step in COPPER_STEPS:
+        copy = emitted_cu[step]
+        emitted_cu[step] += 1
+        if 2 * step == GROUP_BBS:
+            port = (step, copy)
+            for g in range(GROUPS):
+                for b in range(GROUP_BBS // 2):
+                    link(copper_end(g, b, port), copper_end(g, b + GROUP_BBS // 2, port))
+        else:
+            port_hi = (step, copy)
+            port_lo = (-step, copy)
+            for g in range(GROUPS):
+                for b in range(GROUP_BBS):
+                    link(
+                        copper_end(g, b, port_hi),
+                        copper_end(g, (b + step) % GROUP_BBS, port_lo),
+                    )
 
-    # Параллельный OCS: pairs (0,1)…(30,31) на свободном слоте
-    bp, cp = ocs_slot(PARALLEL_OCS_SLOT)
-    for p in range(0, GROUPS, 2):
-        link(chip(p, bp, cp), chip(p + 1, bp, cp))
+    # Циркулянт по OCS. Ребро шага d < 16: порт +d группы g ↔ порт −d группы g+d.
+    # Антипод (шаг 16, две копии): оба конца на одном и том же номере порта.
+    ports = circulant_ports()
+    slot_of = {port: idx for idx, port in enumerate(ports)}
+
+    def endpoint(group: int, port: tuple[int, int]) -> int:
+        board, chip_i = ocs_slot(slot_of[port])
+        return chip(group, board, chip_i)
+
+    emitted: Counter[int] = Counter()
+    for step in CIRCULANT_STEPS:
+        copy = emitted[step]
+        emitted[step] += 1
+        if 2 * step == GROUPS:
+            port = (step, copy)
+            for g in range(GROUPS // 2):
+                link(endpoint(g, port), endpoint(g + GROUPS // 2, port))
+        else:
+            port_hi = (step, copy)
+            port_lo = (-step, copy)
+            for g in range(GROUPS):
+                link(endpoint(g, port_hi), endpoint((g + step) % GROUPS, port_lo))
 
     return edges
 
@@ -303,6 +379,64 @@ def check_patterns() -> None:
         raise SystemExit("hotspot: узлы вне 0..N-1 или с повторами")
 
 
+def check_copper_circulant(edges: set[tuple[int, int]]) -> None:
+    """Каждая плата смежна по шагам COPPER_STEPS, степень ровно 8."""
+    expect: Counter[int] = Counter()
+    for step in COPPER_STEPS:
+        if not 1 <= step <= GROUP_BBS // 2:
+            raise SystemExit(f"шаг медного циркулянта вне 1..{GROUP_BBS // 2}: {step}")
+        expect[step] += 1 if 2 * step == GROUP_BBS else 2
+    if sum(expect.values()) != COPPER_PORTS_PER_BOARD:
+        raise SystemExit(
+            f"степень медного циркулянта {sum(expect.values())} ≠ {COPPER_PORTS_PER_BOARD}: "
+            f"простой C_{GROUP_BBS} даёт ≤{GROUP_BBS - 1} портов"
+        )
+    by_board: list[list[Counter[int]]] = [
+        [Counter() for _ in range(GROUP_BBS)] for _ in range(GROUPS)
+    ]
+    for u, v in edges:
+        gu, bu, _ = decode(u)
+        gv, bv, _ = decode(v)
+        if gu != gv or bu == bv:
+            continue
+        dist = min((bv - bu) % GROUP_BBS, (bu - bv) % GROUP_BBS)
+        by_board[gu][bu][dist] += 1
+        by_board[gv][bv][dist] += 1
+    for g, boards in enumerate(by_board):
+        for b, hist in enumerate(boards):
+            if hist != expect:
+                raise SystemExit(
+                    f"группа {g} плата {b}: copper {dict(hist)} ≠ циркулянт {dict(expect)}"
+                )
+
+
+def check_circulant(edges: set[tuple[int, int]]) -> None:
+    """Каждая группа смежна по шагам CIRCULANT_STEPS, степень ровно 32."""
+    expect: Counter[int] = Counter()
+    for step in CIRCULANT_STEPS:
+        if not 1 <= step <= GROUPS // 2:
+            raise SystemExit(f"шаг циркулянта вне 1..{GROUPS // 2}: {step}")
+        expect[step] += 1 if 2 * step == GROUPS else 2
+    if sum(expect.values()) != CIRCULANT_DEGREE:
+        raise SystemExit(
+            f"степень циркулянта {sum(expect.values())} ≠ {CIRCULANT_DEGREE}: "
+            f"простой C_{GROUPS} даёт ≤{GROUPS - 1} портов, бюджет платы — "
+            f"{OCS_PORTS_PER_BOARD} OCS × {GROUP_BBS} плат"
+        )
+    by_group: list[Counter[int]] = [Counter() for _ in range(GROUPS)]
+    for u, v in edges:
+        gu = decode(u)[0]
+        gv = decode(v)[0]
+        if gu == gv:
+            continue
+        dist = min((gv - gu) % GROUPS, (gu - gv) % GROUPS)
+        by_group[gu][dist] += 1
+        by_group[gv][dist] += 1
+    for g, hist in enumerate(by_group):
+        if hist != expect:
+            raise SystemExit(f"группа {g}: OCS {dict(hist)} ≠ циркулянт {dict(expect)}")
+
+
 def check_invariants(m: dict, ports: dict) -> None:
     if (
         m["n"] != N
@@ -342,9 +476,12 @@ def main() -> None:
     print(
         f"n={m['n']} deg={m['min_degree']}-{m['max_degree']} "
         f"mean={m['mean_degree']:.3f} diam={m['diameter']} "
-        f"asp={m['asp']:.3f} links={m['links']}",
+        f"asp={m['asp']:.3f} links={m['links']} "
+        f"copper=±1..±3,4×2 ocs=±1..±15,16×2",
         flush=True,
     )
+    check_copper_circulant(graph)
+    check_circulant(graph)
     check_invariants(m, ports)
 
     check_patterns()
