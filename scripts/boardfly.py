@@ -1,21 +1,41 @@
 #!/usr/bin/env python3
-"""Boardfly 4×8×36: граф → anynet → BookSim."""
+"""Boardfly 4×8×32 → anynet → BookSim.
+
+Иерархия: K4 на плате, K8+matching по меди в группе, K32+matching по OCS.
+Бюджет платы: 8 copper + 4 OCS. K32 даёт 31 оптический линк/группу;
+16-й matching параллельных OCS заполняет 32-й порт → ровно 4 OCS/плату, 1/чип.
+"""
 
 from __future__ import annotations
 
 import re
 import subprocess
-import sys
-from collections import deque
+from collections import Counter, deque
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 BOOKSIM = ROOT / "booksim2" / "src" / "booksim"
 OUT = ROOT / "experiments"
 
-BB, GROUP_BBS, GROUPS = 4, 8, 36
-N = BB * GROUP_BBS * GROUPS  # 1152
+BB, GROUP_BBS, GROUPS = 4, 8, 32
+N = BB * GROUP_BBS * GROUPS  # 1024
+CHIPS_PER_GROUP = BB * GROUP_BBS  # 32
 INJECTION_RATE = 0.02
+
+COPPER_PORTS_PER_BOARD = 8
+OCS_PORTS_PER_BOARD = 4
+# Слот параллельного OCS (после 31 пира K32): board 7, chip 3.
+PARALLEL_OCS_SLOT = CHIPS_PER_GROUP - 1
+
+# K4·boards + (K8+cu-match)·groups + (K32 + OCS-match)
+EXPECTED_LINKS = (
+    GROUPS * GROUP_BBS * 6
+    + GROUPS * (28 + 4)
+    + GROUPS * (GROUPS - 1) // 2
+    + GROUPS // 2
+)
+EXPECTED_DIAMETER = 7
+EXPECTED_MEAN_DEGREE = 2 * EXPECTED_LINKS / N  # 6.0
 
 CFG = """\
 topology = anynet;
@@ -58,6 +78,23 @@ def chip(group: int, bb: int, c: int) -> int:
     return (group * GROUP_BBS + bb) * BB + c
 
 
+def decode(node: int) -> tuple[int, int, int]:
+    c = node % BB
+    t = node // BB
+    return t // GROUP_BBS, t % GROUP_BBS, c
+
+
+def ocs_slot(idx: int) -> tuple[int, int]:
+    """Слот 0..31 → (плата, чип)."""
+    return idx % GROUP_BBS, idx // GROUP_BBS
+
+
+def ocs_endpoint(local: int, remote: int) -> tuple[int, int]:
+    """Эндпоинт K32: индекс пира среди |G|-1 соседей."""
+    idx = remote if remote < local else remote - 1
+    return ocs_slot(idx)
+
+
 def boardfly_edges() -> set[tuple[int, int]]:
     edges: set[tuple[int, int]] = set()
 
@@ -67,20 +104,71 @@ def boardfly_edges() -> set[tuple[int, int]]:
         edges.add((a, b) if a < b else (b, a))
 
     for g in range(GROUPS):
+        # K4 на плате
         for bb in range(GROUP_BBS):
             for a in range(BB):
                 for b in range(a + 1, BB):
                     link(chip(g, bb, a), chip(g, bb, b))
+
+        # K8 по меди (7 портов/плату)
         for i in range(GROUP_BBS):
             for j in range(i + 1, GROUP_BBS):
                 link(chip(g, i, j % BB), chip(g, j, i % BB))
+
+        # 8-й copper: diametric matching через центр — (0,4)(1,5)(2,6)(3,7).
+        # K8 уже даёт i↔i+4 на чипах i%4; параллель — на (i%4+1)%4.
+        for i in range(GROUP_BBS // 2):
+            j = i + GROUP_BBS // 2
+            c = (i % BB + 1) % BB
+            link(chip(g, i, c), chip(g, j, c))
+
+    # K32 по OCS
     for p in range(GROUPS):
         for q in range(p + 1, GROUPS):
-            link(
-                chip(p, q % GROUP_BBS, (q // GROUP_BBS) % BB),
-                chip(q, p % GROUP_BBS, (p // GROUP_BBS) % BB),
-            )
+            bp, cp = ocs_endpoint(p, q)
+            bq, cq = ocs_endpoint(q, p)
+            link(chip(p, bp, cp), chip(q, bq, cq))
+
+    # Параллельный OCS: pairs (0,1)…(30,31) на свободном слоте
+    bp, cp = ocs_slot(PARALLEL_OCS_SLOT)
+    for p in range(0, GROUPS, 2):
+        link(chip(p, bp, cp), chip(p + 1, bp, cp))
+
     return edges
+
+
+def port_budget(edges: set[tuple[int, int]]) -> dict:
+    copper: Counter[tuple[int, int]] = Counter()
+    optical_board: Counter[tuple[int, int]] = Counter()
+    optical_chip: Counter[int] = Counter()
+    for u, v in edges:
+        gu, bu, _ = decode(u)
+        gv, bv, _ = decode(v)
+        if gu == gv and bu == bv:
+            continue
+        if gu == gv:
+            copper[(gu, bu)] += 1
+            copper[(gv, bv)] += 1
+        else:
+            optical_board[(gu, bu)] += 1
+            optical_board[(gv, bv)] += 1
+            optical_chip[u] += 1
+            optical_chip[v] += 1
+
+    boards = [(g, b) for g in range(GROUPS) for b in range(GROUP_BBS)]
+    cu = [copper[b] for b in boards]
+    opt = [optical_board[b] for b in boards]
+    return {
+        "copper_min": min(cu),
+        "copper_max": max(cu),
+        "optical_min": min(opt),
+        "optical_max": max(opt),
+        "optical_mean": sum(opt) / len(opt),
+        "chip_optical_max": max(optical_chip[i] for i in range(N)),
+        "group_optical": [
+            sum(optical_board[(g, b)] for b in range(GROUP_BBS)) for g in range(GROUPS)
+        ],
+    }
 
 
 def metrics(n: int, edges: set[tuple[int, int]]) -> dict:
@@ -148,20 +236,49 @@ def parse_stats(output: str) -> dict:
     }
 
 
+def check_invariants(m: dict, ports: dict) -> None:
+    if (
+        m["n"] != N
+        or m["diameter"] != EXPECTED_DIAMETER
+        or m["links"] != EXPECTED_LINKS
+        or abs(m["mean_degree"] - EXPECTED_MEAN_DEGREE) > 0.02
+    ):
+        raise SystemExit(
+            f"инварианты: ожидали n={N}, diam={EXPECTED_DIAMETER}, "
+            f"links={EXPECTED_LINKS}, mean≈{EXPECTED_MEAN_DEGREE:.3f}; "
+            f"получено n={m['n']}, diam={m['diameter']}, links={m['links']}, "
+            f"mean={m['mean_degree']:.3f}"
+        )
+    if ports["copper_min"] != COPPER_PORTS_PER_BOARD or ports["copper_max"] != COPPER_PORTS_PER_BOARD:
+        raise SystemExit(
+            f"copper: ожидали {COPPER_PORTS_PER_BOARD}, "
+            f"получено {ports['copper_min']}-{ports['copper_max']}"
+        )
+    if ports["optical_min"] != OCS_PORTS_PER_BOARD or ports["optical_max"] != OCS_PORTS_PER_BOARD:
+        raise SystemExit(
+            f"OCS: ожидали {OCS_PORTS_PER_BOARD} на плату, "
+            f"получено {ports['optical_min']}-{ports['optical_max']}"
+        )
+    if ports["chip_optical_max"] > 1:
+        raise SystemExit("на чипе должен быть ≤1 оптический порт")
+    if any(n != CHIPS_PER_GROUP for n in ports["group_optical"]):
+        raise SystemExit(f"у группы должно быть ровно {CHIPS_PER_GROUP} OCS-портов")
+
+
 def main() -> None:
     if not BOOKSIM.exists():
         raise SystemExit(f"Нет {BOOKSIM}. Соберите: make booksim")
 
     graph = boardfly_edges()
     m = metrics(N, graph)
+    ports = port_budget(graph)
     print(
         f"n={m['n']} deg={m['min_degree']}-{m['max_degree']} "
         f"mean={m['mean_degree']:.3f} diam={m['diameter']} "
         f"asp={m['asp']:.3f} links={m['links']}",
         flush=True,
     )
-    if m["diameter"] != 7 or m["max_degree"] != 7 or abs(m["mean_degree"] - 5.84) > 0.02:
-        raise SystemExit("инварианты Boardfly не сошлись (ожидались diam=7, maxdeg=7, mean≈5.84)")
+    check_invariants(m, ports)
 
     OUT.mkdir(parents=True, exist_ok=True)
     anynet = OUT / "boardfly.anynet"
