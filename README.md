@@ -6,7 +6,7 @@
 
 Слева — группа: 8 плат с полносвязными 4 TPU на каждой, платы тоже полносвязны. Справа — pod из групп через OCS.
 
-Порты платы по [официальному deep dive](https://cloud.google.com/blog/products/compute/tpu-8t-and-tpu-8i-technical-deep-dive): **8 copper + 4 OCS**.
+Порты платы по [официальному deep dive](https://cloud.google.com/blog/products/compute/tpu-8t-and-tpu-8i-technical-deep-dive): **8 copper + 4 OCS**. Медь: K8 + diametric matching 8-го порта через центр группы — пары плат **(0,4)(1,5)(2,6)(3,7)**.
 
 **Компромисс оптики.** Полный K32 даёт только 31 линк/группу при бюджете \(8 \times 4 = 32\), поэтому ровно 4 OCS на каждую плату из одного K32 не собрать. В модели: **K32 + perfect matching** из 16 параллельных OCS (второе ребро между парными группами на другом чипе). Итог: **ровно 4 OCS на плату, 1 на чип**, diam=7, N=1024. Trade-off — у 16 пар групп два оптических пути вместо одного.
 
@@ -25,7 +25,7 @@ make
 Ожидаемый вывод:
 
 ```
-n=1024 deg=5-7 mean=6.000 diam=7 asp=4.972 links=3072
+n=1024 deg=5-7 mean=6.000 diam=7 asp=5.008 links=3072
 ports copper=8-8 ocs=4-4 (mean 4.000) chip_ocs≤1
-inj=0.02 latency=25.854 hops=5.952 accepted=0.020
+inj=0.02 latency=25.973 hops=5.982 accepted=0.020
 ```

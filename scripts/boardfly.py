@@ -115,12 +115,12 @@ def boardfly_edges() -> set[tuple[int, int]]:
             for j in range(i + 1, GROUP_BBS):
                 link(chip(g, i, j % BB), chip(g, j, i % BB))
 
-        # 8-й copper: matching параллельных линков
-        for i in range(0, GROUP_BBS, 2):
-            j = i + 1
-            ci = (j % BB + 1) % BB
-            cj = (i % BB + 1) % BB
-            link(chip(g, i, ci), chip(g, j, cj))
+        # 8-й copper: diametric matching через центр — (0,4)(1,5)(2,6)(3,7).
+        # K8 уже даёт i↔i+4 на чипах i%4; параллель — на (i%4+1)%4.
+        for i in range(GROUP_BBS // 2):
+            j = i + GROUP_BBS // 2
+            c = (i % BB + 1) % BB
+            link(chip(g, i, c), chip(g, j, c))
 
     # K32 по OCS
     for p in range(GROUPS):
