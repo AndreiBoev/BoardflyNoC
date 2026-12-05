@@ -278,12 +278,6 @@ def main() -> None:
         f"asp={m['asp']:.3f} links={m['links']}",
         flush=True,
     )
-    print(
-        f"ports copper={ports['copper_min']}-{ports['copper_max']} "
-        f"ocs={ports['optical_min']}-{ports['optical_max']} "
-        f"(mean {ports['optical_mean']:.3f}) chip_ocs≤{ports['chip_optical_max']}",
-        flush=True,
-    )
     check_invariants(m, ports)
 
     OUT.mkdir(parents=True, exist_ok=True)

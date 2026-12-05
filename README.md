@@ -26,6 +26,5 @@ make
 
 ```
 n=1024 deg=5-7 mean=6.000 diam=7 asp=5.008 links=3072
-ports copper=8-8 ocs=4-4 (mean 4.000) chip_ocs≤1
 inj=0.02 latency=25.973 hops=5.982 accepted=0.020
 ```
