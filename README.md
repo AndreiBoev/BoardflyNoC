@@ -8,7 +8,7 @@
 
 Порты платы по [официальному deep dive](https://cloud.google.com/blog/products/compute/tpu-8t-and-tpu-8i-technical-deep-dive): **8 copper + 4 OCS**. Медь: K8 + diametric matching 8-го порта через центр группы — пары плат **(0,4)(1,5)(2,6)(3,7)**.
 
-**Компромисс оптики.** Полный K32 даёт только 31 линк/группу при бюджете \(8 \times 4 = 32\), поэтому ровно 4 OCS на каждую плату из одного K32 не собрать. В модели: **K32 + perfect matching** из 16 параллельных OCS (второе ребро между парными группами на другом чипе). Итог: **ровно 4 OCS на плату, 1 на чип**, diam=7, N=1024. Trade-off — у 16 пар групп два оптических пути вместо одного.
+**Циркулянт между группами.** Межгрупповой ярус — \(C_{32}(\pm 1,\ldots,\pm 15,\,16^{2})\), а не K32 с отдельным matching. Простой циркулянт на 32 вершинах имеет степень не больше 31 (шаг 16 один: \(16\equiv -16\)), то есть 31 OCS на группу — меньше четырёх на плату при бюджете \(8 \times 4 = 32\). Степень зафиксирована на **32** удвоением шага 16: это единственный генератор, который добавляет ровно один порт, не вылезая на 33-й. Прямые рёбра ко всем остальным группам остаются — иначе 32-й порт стал бы повтором соседа и у части пар появился бы второй оптический hop. У противоположной группы два пути на разных чипах. Итог: **ровно 4 OCS на плату, ≤1 на чип**, diam=7, N=1024.
 
 ```bash
 sudo apt-get install -y build-essential flex bison python3
@@ -16,7 +16,7 @@ git submodule update --init --recursive
 make
 ```
 
-`scripts/boardfly.py` строит граф (K4 / K8+matching / K32+OCS-matching), проверяет порт-бюджет и диаметр и гоняет четыре профиля BookSim при inj=0.02.
+`scripts/boardfly.py` строит граф (K4 / K8+matching / циркулянт степени 32), проверяет порт-бюджет и диаметр и гоняет четыре профиля BookSim при inj=0.02.
 
 - **random** — `uniform`: назначение равномерно из `0…1023` (BookSim может выбрать тот же узел).
 - **bitreverse** — `bitrev`: разворот 10 бит номера чипа (`1024 = 2^10`).
@@ -30,9 +30,9 @@ make
 Ожидаемый вывод:
 
 ```
-n=1024 deg=5-7 mean=6.000 diam=7 asp=5.008 links=3072
-random     inj=0.02 latency=25.973 hops=5.982 accepted=0.020
-bitreverse inj=0.02 latency=23.539 hops=5.371 accepted=0.020
-tornado    inj=0.02 latency=26.341 hops=6.024 accepted=0.020
-hotspot    inj=0.02 latency=27.772 hops=6.155 accepted=0.020
+n=1024 deg=5-7 mean=6.000 diam=7 asp=4.958 links=3072 circulant=±1..±15,16×2
+random     inj=0.02 latency=25.881 hops=5.958 accepted=0.020
+bitreverse inj=0.02 latency=25.522 hops=5.870 accepted=0.020
+tornado    inj=0.02 latency=26.915 hops=6.186 accepted=0.020
+hotspot    inj=0.02 latency=27.148 hops=6.043 accepted=0.020
 ```
