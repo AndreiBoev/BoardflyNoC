@@ -9,9 +9,12 @@
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
+import sys
 from collections import Counter, deque
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -22,6 +25,16 @@ BB, GROUP_BBS, GROUPS = 4, 8, 32
 N = BB * GROUP_BBS * GROUPS  # 1024
 CHIPS_PER_GROUP = BB * GROUP_BBS  # 32
 INJECTION_RATE = 0.02
+
+# Свип не меняет граф: те же четыре профиля и тот же конфиг, другой injection_rate.
+# accepted ещё равен injection, пока прогон сошёлся и accepted >= (1 - TOL) * inj.
+SATURATION_TOL = 0.01
+SWEEP_RATES: dict[str, tuple[float, ...]] = {
+    "random": (0.01, 0.02, 0.05, 0.10, 0.20, 0.30, 0.35, 0.39, 0.40),
+    "bitreverse": (0.01, 0.02, 0.05, 0.07, 0.08, 0.10),
+    "tornado": (0.01, 0.02, 0.03, 0.04, 0.05),
+    "hotspot": (0.01, 0.02, 0.03, 0.04),
+}
 
 # Профили — штатные паттерны BookSim (src/traffic.cpp), inj общий.
 # random:     uniform, dest = RandomInt(N-1) (включая себя).
@@ -307,19 +320,74 @@ def write_anynet(path: Path, n: int, edges: set[tuple[int, int]]) -> None:
 
 
 def parse_stats(output: str) -> dict:
+    """Последнее значение каждой метрики.
+
+    У сошедшегося прогона это сводка Overall. Если BookSim оборвал симуляцию
+    по latency_thres, сводки нет — остаётся последний напечатанный сэмпл.
+    """
     marker = "====== Overall Traffic Statistics ======"
-    text = output.split(marker, 1)[1] if marker in output else output
 
-    def grab(label: str) -> float | None:
-        match = re.search(rf"{re.escape(label)}\s*=\s*([0-9.eE+-]+)", text)
-        return float(match.group(1)) if match else None
+    def last(label: str) -> float | None:
+        found = re.findall(rf"{re.escape(label)}\s*=\s*([0-9.eE+-]+)", output)
+        return float(found[-1]) if found else None
 
+    unstable = "Aborting simulation" in output or "Simulation unstable" in output
     return {
-        "latency": grab("Packet latency average"),
-        "hops": grab("Hops average"),
-        "accepted": grab("Accepted flit rate average"),
-        "completed": marker in output,
+        "latency": last("Packet latency average"),
+        "hops": last("Hops average"),
+        "accepted": last("Accepted flit rate average"),
+        "completed": marker in output and not unstable,
+        "unstable": unstable or marker not in output,
     }
+
+
+def keeps_up(accepted: float | None, rate: float, completed: bool) -> bool:
+    return bool(
+        completed
+        and accepted is not None
+        and accepted >= (1.0 - SATURATION_TOL) * rate
+    )
+
+
+def run_booksim(cfg: Path, log: Path) -> str:
+    try:
+        proc = subprocess.run(
+            [str(BOOKSIM), str(cfg)],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=900,
+            check=False,
+        )
+        output = (proc.stdout or "") + (("\n" + proc.stderr) if proc.stderr else "")
+    except subprocess.TimeoutExpired as exc:
+        stdout = exc.stdout or ""
+        stderr = exc.stderr or ""
+        if isinstance(stdout, bytes):
+            stdout = stdout.decode("utf-8", "replace")
+        if isinstance(stderr, bytes):
+            stderr = stderr.decode("utf-8", "replace")
+        output = stdout + (("\n" + stderr) if stderr else "") + "\nTIMEOUT\n"
+    log.write_text(output, encoding="utf-8")
+    return output
+
+
+def format_row(name: str, rate: float, stats: dict) -> str:
+    latency = f"{stats['latency']:.3f}" if stats["latency"] is not None else "—"
+    hops = f"{stats['hops']:.3f}" if stats["hops"] is not None else "—"
+    accepted = f"{stats['accepted']:.4f}" if stats["accepted"] is not None else "—"
+    if stats["latency"] is None or stats["accepted"] is None:
+        state = "failed"
+    elif not stats["completed"]:
+        state = "unstable"
+    elif keeps_up(stats["accepted"], rate, True):
+        state = "ok"
+    else:
+        state = "behind"
+    return (
+        f"{name:<10} inj={rate:.2f} latency={latency} "
+        f"hops={hops} accepted={accepted} {state}"
+    )
 
 
 def bitrev_dest(source: int, nodes: int = N) -> int:
@@ -466,7 +534,7 @@ def check_invariants(m: dict, ports: dict) -> None:
         raise SystemExit(f"у группы должно быть ровно {CHIPS_PER_GROUP} OCS-портов")
 
 
-def main() -> None:
+def prepare() -> Path:
     if not BOOKSIM.exists():
         raise SystemExit(f"Нет {BOOKSIM}. Соберите: make booksim")
 
@@ -483,13 +551,15 @@ def main() -> None:
     check_copper_circulant(graph)
     check_circulant(graph)
     check_invariants(m, ports)
-
     check_patterns()
 
     OUT.mkdir(parents=True, exist_ok=True)
     anynet = OUT / "boardfly.anynet"
     write_anynet(anynet, N, graph)
+    return anynet
 
+
+def baseline(anynet: Path) -> None:
     for name, traffic in traffic_patterns():
         cfg = OUT / f"booksim-{name}.cfg"
         cfg.write_text(
@@ -500,26 +570,89 @@ def main() -> None:
             ),
             encoding="utf-8",
         )
-        proc = subprocess.run(
-            [str(BOOKSIM), str(cfg)],
-            cwd=ROOT,
-            capture_output=True,
-            text=True,
-            timeout=900,
-            check=False,
-        )
-        log = OUT / f"booksim-{name}.log"
-        output = (proc.stdout or "") + (("\n" + proc.stderr) if proc.stderr else "")
-        log.write_text(output, encoding="utf-8")
+        output = run_booksim(cfg, OUT / f"booksim-{name}.log")
         stats = parse_stats(output)
         if not stats["completed"] or stats["latency"] is None or stats["hops"] is None:
-            raise SystemExit(f"BookSim ({name}) не завершился, см. {log}")
+            raise SystemExit(f"BookSim ({name}) не завершился, см. {OUT / f'booksim-{name}.log'}")
         print(
             f"{name:<10} inj={INJECTION_RATE:.2f} "
             f"latency={stats['latency']:.3f} hops={stats['hops']:.3f} "
             f"accepted={stats['accepted']:.3f}",
             flush=True,
         )
+
+
+def sweep_one(anynet: Path, name: str, traffic: str, rate: float) -> tuple[str, float, dict]:
+    sweep_dir = OUT / "sweep"
+    sweep_dir.mkdir(parents=True, exist_ok=True)
+    tag = f"{name}-{rate:.4f}"
+    cfg = sweep_dir / f"{tag}.cfg"
+    cfg.write_text(
+        CFG.format(
+            network_file=anynet,
+            injection_rate=f"{rate:.4f}",
+            traffic=traffic,
+        ),
+        encoding="utf-8",
+    )
+    output = run_booksim(cfg, sweep_dir / f"{tag}.log")
+    return name, rate, parse_stats(output)
+
+
+def sweep(anynet: Path) -> None:
+    patterns = dict(traffic_patterns())
+    jobs = [
+        (name, patterns[name], rate)
+        for name, _ in traffic_patterns()
+        for rate in SWEEP_RATES[name]
+    ]
+    workers = min(4, os.cpu_count() or 1)
+    rows: list[tuple[str, float, dict]] = []
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(sweep_one, anynet, name, traffic, rate) for name, traffic, rate in jobs]
+        for fut in as_completed(futures):
+            row = fut.result()
+            rows.append(row)
+            print(format_row(*row), flush=True)
+
+    order = {name: i for i, (name, _) in enumerate(traffic_patterns())}
+    rows.sort(key=lambda row: (order[row[0]], row[1]))
+    print(flush=True)
+    for row in rows:
+        print(format_row(*row), flush=True)
+    print(flush=True)
+    missing = False
+    for name, _ in traffic_patterns():
+        last_equal: float | None = None
+        first_behind: float | None = None
+        for name_, rate, stats in rows:
+            if name_ != name:
+                continue
+            if stats["accepted"] is None or stats["latency"] is None:
+                missing = True
+                if first_behind is None:
+                    first_behind = rate
+                continue
+            if keeps_up(stats["accepted"], rate, stats["completed"]):
+                if first_behind is None:
+                    last_equal = rate
+            elif first_behind is None:
+                first_behind = rate
+        last = f"{last_equal:.2f}" if last_equal is not None else "—"
+        first = f"{first_behind:.2f}" if first_behind is not None else "выше сетки"
+        print(f"{name:<10} last_equal={last} first_behind={first}", flush=True)
+    if missing:
+        raise SystemExit("свип: нет статистики, см. experiments/sweep/")
+
+
+def main() -> None:
+    if len(sys.argv) > 1 and (len(sys.argv) != 2 or sys.argv[1] != "sweep"):
+        raise SystemExit("использование: boardfly.py [sweep]")
+    anynet = prepare()
+    if len(sys.argv) > 1:
+        sweep(anynet)
+    else:
+        baseline(anynet)
 
 
 if __name__ == "__main__":
